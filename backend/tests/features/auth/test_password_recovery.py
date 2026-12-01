@@ -46,7 +46,7 @@ class FakeGoTrue:
         self.consumed.add(params["token_hash"])
         return SimpleNamespace(
             user=SimpleNamespace(id="sb-user-1"),
-            session=SimpleNamespace(access_token="recovery-jwt"),
+            session=SimpleNamespace(access_token="link-jwt"),
         )
 
     def names(self):
@@ -105,7 +105,7 @@ async def test_reset_sets_the_password_and_ends_every_session(service, gotrue):
     assert gotrue.calls == [
         ("verify_otp", {"type": "recovery", "token_hash": "hash-1"}),
         ("update_user_by_id", "sb-user-1", {"password": "N3wPassword!"}),
-        ("sign_out", "recovery-jwt", "global"),
+        ("sign_out", "link-jwt", "global"),
     ]
     assert isinstance(result, MessageResponse)
 
@@ -143,7 +143,7 @@ async def test_a_rejected_password_says_so_and_closes_the_recovery_session(
         await service.reset_password("hash-1", "N3wPassword!")
 
     assert "password could not be set" in str(refused.value.message)
-    assert gotrue.calls[-1] == ("sign_out", "recovery-jwt", "local")
+    assert gotrue.calls[-1] == ("sign_out", "link-jwt", "local")
 
 
 async def test_reset_still_succeeds_if_revoking_old_sessions_fails(service, gotrue):

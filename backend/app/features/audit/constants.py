@@ -49,6 +49,7 @@ AUTH_SIGN_UP = "auth.sign_up"
 AUTH_SIGN_IN = "auth.sign_in"
 AUTH_SIGN_OUT = "auth.sign_out"
 AUTH_PASSWORD_RESET = "auth.password_reset"
+AUTH_EMAIL_VERIFIED = "auth.email_verified"
 
 ADMIN_INVITATION_CREATED = "admin.invitation_created"
 ADMIN_INVITATION_REVOKED = "admin.invitation_revoked"

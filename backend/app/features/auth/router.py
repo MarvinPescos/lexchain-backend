@@ -17,6 +17,7 @@ from .schemas import (
     SignInResponse,
     SignUpRequest,
     SignUpResponse,
+    VerifyEmailRequest,
 )
 from .service import AuthService
 
@@ -214,6 +215,62 @@ async def resend_verification(
         account.
     """
     return await service.resend_verification_email(data.email)
+
+
+@router.post(
+    "/verify-email",
+    response_model=MessageResponse,
+    status_code=status.HTTP_200_OK,
+    summary="Confirm a sign-up from its confirmation link",
+    description="""
+    Verify the email address using the `token_hash` from a sign-up confirmation link.
+
+    - **Link**: Sign-up and resend emails open the frontend verify page
+      (`EMAIL_CONFIRM_REDIRECT`) with `?token_hash=...&type=email`. The page calls
+      this endpoint; opening the page alone confirms nothing.
+    - **Success**: The address is verified and the user is sent to sign in. No
+      session is issued.
+    - **400**: The link is invalid, expired or already used. Offer
+      `POST /auth/resend-verification`, and sign-in for anyone already verified.
+    - **502**: Supabase is unreachable. The link usually still works: retry it, or
+      request a new one if the retry gets a 400.
+    - **Rate Limit**: 5 requests per minute.
+    """,
+    responses={
+        200: {"description": "Email verified; sign in next"},
+        400: {"description": "Link invalid, expired or already used"},
+        422: {"description": "token_hash missing"},
+        429: {
+            "description": "Too Many Requests - Rate limit exceeded",
+            "content": {
+                "application/json": {"example": {"error": "Rate limit exceeded"}}
+            },
+        },
+        502: {"description": "Failed to connect to Supabase"},
+    },
+)
+@limiter.limit(RateLimits.AUTH_STRICT)
+async def verify_email(
+    request: Request,
+    data: VerifyEmailRequest,
+    service: AuthService = Depends(get_auth_service),
+) -> MessageResponse:
+    """
+    Confirm a sign-up from its confirmation link.
+
+    Args:
+        request: The fastAPI request object.
+        data: Payload containing the link's token hash.
+        service: The authentication service.
+
+    Returns:
+        A message telling the user to sign in.
+
+    Raises:
+        BadRequestError: If the link is invalid, expired or already used.
+        BadGatewayError: If Supabase is unreachable.
+    """
+    return await service.verify_email(data.token_hash)
 
 
 @router.post(

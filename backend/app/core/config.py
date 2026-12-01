@@ -300,6 +300,16 @@ class Settings(BaseSettings):
         default="http://localhost:3000/reset-password",
         description="Frontend page a password-recovery email links to",
     )
+    # Sign-up and resent confirmation emails link here. Must also be on
+    # Supabase's Redirect URLs allow-list, and the Confirm signup email
+    # template must link to
+    # {{ .RedirectTo }}?token_hash={{ .TokenHash }}&type=email
+    # — not {{ .ConfirmationURL }}, which verifies on Supabase and sends the
+    # user to the Site URL (the homepage) with tokens in the fragment.
+    EMAIL_CONFIRM_REDIRECT: str = Field(
+        default="http://localhost:3000/verify-email",
+        description="Frontend page a sign-up confirmation email links to",
+    )
     # Invitation emails link here. Must be http(s): mail clients such as
     # Gmail strip links with a custom scheme (lexchain://), leaving plain text.
     SIGN_UP_URL: str = Field(
