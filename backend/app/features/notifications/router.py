@@ -69,6 +69,32 @@ async def mark_read(
 
 
 @router.patch(
+    "/{notification_id}/unread",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Mark notification as unread",
+    description=(
+        "Puts one of the caller's notifications back to unread, so it counts "
+        "toward `/unread-count` and shows under `unread_only` again. Safe to "
+        "repeat: an already-unread notification stays unread and the count "
+        "does not change."
+    ),
+    responses={
+        204: {"description": "Marked as unread (or already was)"},
+        401: {"description": "Not authenticated"},
+        404: {"description": "Not found or not yours"},
+    },
+)
+async def mark_unread(
+    notification_id: uuid.UUID,
+    current_user: AuthenticatedUser = Depends(require_auth),
+    service: NotificationService = Depends(get_notification_service),
+):
+    ok = await service.mark_unread(current_user.user_id, notification_id)
+    if not ok:
+        raise NotFoundError("Notification not found")
+
+
+@router.patch(
     "/read-all",
     response_model=MarkAllReadResponse,
     status_code=status.HTTP_200_OK,
