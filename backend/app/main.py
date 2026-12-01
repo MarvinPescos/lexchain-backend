@@ -14,6 +14,7 @@ import app.all_models  # Ensure all SQLAlchemy models are registered at startup
 from app.features.admin import router as admin_router
 from app.features.audit import router as audit_router
 from app.features.auth import router as auth_router
+from app.features.auth.email_links import log_email_link_problems
 
 from app.features.books import router as book_router
 from app.features.documents import router as document_router
@@ -40,6 +41,11 @@ from app.shared.utils.to_dict import build_error_response
 async def lifespan(app: FastAPI):
     async with async_engine.connect() as connection:
         await check_schema_revision(connection)
+    log_email_link_problems(
+        environment=settings.ENVIRONMENT,
+        password_reset_redirect=settings.PASSWORD_RESET_REDIRECT,
+        email_confirm_redirect=settings.EMAIL_CONFIRM_REDIRECT,
+    )
     yield
     await close_db()
 
