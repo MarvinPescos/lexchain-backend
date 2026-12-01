@@ -35,6 +35,36 @@ _IDENTIFIER = re.compile(
 )
 
 
+_SPACE = re.compile(r"\s+")
+_NOT_ALNUM = re.compile(r"[\W_]+")
+
+
+def _key(text: str) -> str:
+    """Text with whitespace dropped: OCR adds and loses spaces between reads
+    ("No.123456" / "No. 123456"), which changes nothing in the document."""
+    return _SPACE.sub("", text)
+
+
+# Letters OCR mixes up from one read of a stamp to the next, folded to one.
+_LOOKALIKES = str.maketrans({"i": "l", "|": "l", "!": "l", "j": "l", "e": "c"})
+
+
+def _fold(text: str) -> str:
+    folded = _NOT_ALNUM.sub("", text).lower().replace("rn", "m").replace("vv", "w")
+    return folded.translate(_LOOKALIKES)
+
+
+def _ocr_noise(original: str, current: str) -> bool:
+    """Same figures, and text that differs only in punctuation or look-alike letters.
+
+    Re-reading a stamp or a scanned page flips "," to "." or "-" to "–", or reads
+    "lcastillo" as "Icastillo" or "leastillo", without the document changing.
+    Figures must match exactly, so "1,000.00" → "10,00.0" or "78945" → "78845"
+    still counts as an edit.
+    """
+    return _fold(original) == _fold(current) and _numbers(original) == _numbers(current)
+
+
 def _amounts(text: str) -> list[str]:
     return [m.replace(",", "") for m in _AMOUNT.findall(text)]
 
@@ -47,8 +77,15 @@ def _classify(original: str, current: str) -> tuple[str, str]:
     """Rank a change by what it would do to the agreement.
 
     Returns (severity, human-readable reason). Money moving is the worst case,
-    then other figures, dates and reference numbers, then wording.
+    then other figures, dates and reference numbers, then wording. A change in
+    punctuation alone is most likely the OCR reading the page differently.
     """
+    if original and current and _ocr_noise(original, current):
+        return (
+            SEVERITY_MINOR,
+            "Possible OCR inconsistency: only punctuation or look-alike letters differ",
+        )
+
     orig_amounts, cur_amounts = _amounts(original), _amounts(current)
     if orig_amounts != cur_amounts:
         if orig_amounts and cur_amounts:
@@ -195,14 +232,15 @@ def diff_blocks(
             }
         )
 
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+    a_keys, b_keys = [_key(t) for t in a], [_key(t) for t in b]
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_keys, b_keys).get_opcodes():
         if tag == "equal":
             continue
         # Equal-length replacements are reported block by block, skipping
         # blocks that did not change, so each segment outlines one region.
         if tag == "replace" and i2 - i1 == j2 - j1:
             for k in range(i2 - i1):
-                if a[i1 + k] != b[j1 + k]:
+                if a_keys[i1 + k] != b_keys[j1 + k]:
                     emit("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1)
         else:
             emit(tag, i1, i2, j1, j2)
@@ -210,7 +248,7 @@ def diff_blocks(
     order = {SEVERITY_CRITICAL: 0, SEVERITY_MAJOR: 1, SEVERITY_MINOR: 2}
     segments.sort(key=lambda s: (order[s["severity"]], s["original_line_start"]))
 
-    similarity = SequenceMatcher(None, "\n".join(a), "\n".join(b)).ratio()
+    similarity = SequenceMatcher(None, "\n".join(a_keys), "\n".join(b_keys)).ratio()
 
     return {
         "segments": segments,
@@ -264,7 +302,8 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
             }
         )
 
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a, b).get_opcodes():
+    a_keys, b_keys = [_key(t) for t in a], [_key(t) for t in b]
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_keys, b_keys).get_opcodes():
         if tag == "equal":
             continue
 
@@ -274,7 +313,7 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
             # line, skipping lines that did not change.
             if i2 - i1 == j2 - j1:
                 for offset in range(i2 - i1):
-                    if a[i1 + offset] == b[j1 + offset]:
+                    if a_keys[i1 + offset] == b_keys[j1 + offset]:
                         continue
                     add(
                         "replace", i1 + offset, i1 + offset + 1,
