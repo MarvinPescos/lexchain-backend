@@ -27,7 +27,7 @@ Recovery depends on detection. RDS recovery reaches back up to 35 days and hourl
 | Archive | Scheduled check, which notifies the lawyer and `BACKUP_ALERT_EMAIL`; blocked by Object Lock on S3 | Not needed | Blocking validated on S3. Alerts validated (#55) |
 | Snapshot row | Verify and the scheduled check, which alerts | Restore, from the chain and archive. `signed_copy_id` needs a DB backup if no signed copy matches the chain | Validated (#55) |
 | `lifecycle` changed to hide tampering | Verify reads the chain first; the scheduled check alerts | Restore | Validated (#55) |
-| Anchor overwritten with the recorder key (C1) | Blocked by the contract | Not needed | Validated on the current contract. The contract the app still points at allowed it |
+| Anchor overwritten with the recorder key (C1) | Blocked by the contract | Not needed | Validated on the current contract, which the app now uses. The old contract allowed it |
 | Anchor replaced with the owner key (C2) | Scheduled watch of the key's events; `anchor_corrected` on verify | Manual, using the previous hash in the alert | Detected, not fixed: the key can still do it. Alert validated on a throwaway anchor (#55); `anchor_corrected` on a real document not exercised |
 | Database wiped | Obvious from the outage | RDS (about 5 minutes lost) or dumps (up to 1 hour lost) | Validated. A dump doesn't restore `auth.identities`; email sign-in still works |
 | Single row deleted | Reconcile job | DB backup | Detection validated; restore validated through RDS |
@@ -48,9 +48,8 @@ When a document's database records are damaged, not just its file:
 
 | Order | Work | Tracked in |
 |---|---|---|
-| 1 | Point the app at the current contract and re-anchor | `issues/03-tampering-attacks-and-database-recovery.md` |
-| 2 | Stop denied requests tripping the missing-dump alarm | `issues/03-tampering-attacks-and-database-recovery.md` |
-| 3 | Restore `auth.identities` from a dump | `issues/03-tampering-attacks-and-database-recovery.md` |
+| 1 | Stop denied requests tripping the missing-dump alarm | `issues/03-tampering-attacks-and-database-recovery.md` |
+| 2 | Restore `auth.identities` from a dump | `issues/03-tampering-attacks-and-database-recovery.md` |
 | Deferred | Owner key off the server (C2) | `backup&recovery_implementation.md`, contract ownership step |
 
 ## Accepted limitations

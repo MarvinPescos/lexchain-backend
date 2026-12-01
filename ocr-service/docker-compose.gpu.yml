@@ -1,0 +1,52 @@
+# The Marker box (g4dn.xlarge, T4 16 GB): Surya on vLLM plus the OCR service.
+# Run from a checkout of this repo on the box:
+#   docker compose -f ocr-service/docker-compose.gpu.yml up -d --build
+# The app box reaches port 8001; set MARKER_API_URL to the `marker_api_url`
+# output and OCR_ENGINE=marker in its .env.
+services:
+  surya:
+    image: vllm/vllm-openai:v0.20.1
+    restart: unless-stopped
+    ipc: host
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - hf-cache:/root/.cache/huggingface
+    # The T4 has no bfloat16, hence --dtype half. The multimodal limits stop
+    # vLLM profiling a full-size dummy video at startup.
+    command: >
+      --model datalab-to/surya-ocr-2
+      --port 8765
+      --dtype half
+      --limit-mm-per-prompt.image 1 --limit-mm-per-prompt.video 0
+      --mm-processor-kwargs.min_pixels 3136
+      --mm-processor-kwargs.max_pixels 6291456
+      --max-num-seqs 16 --max-num-batched-tokens 4096
+      --gpu-memory-utilization 0.80
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8765/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 40
+      start_period: 300s
+
+  ocr:
+    build: .
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      SURYA_INFERENCE_URL: http://127.0.0.1:8765/v1
+      VLLM_GPU_TYPE: t4
+      OCR_WORKERS: 2
+    depends_on:
+      surya: { condition: service_healthy }
+
+volumes:
+  hf-cache:
