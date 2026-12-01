@@ -11,6 +11,14 @@ value an attacker could move.
 from typing import get_args
 
 from app.core import settings
+from app.features.audit import AuditTrail
+from app.features.audit.constants import (
+    INTEGRITY_ANCHORED_RECORD_MISSING,
+    MODULE_INTEGRITY,
+    OUTCOME_FAILURE,
+    RESOURCE_DOCUMENT,
+    VISIBILITY_LAWYERS,
+)
 from app.features.documents.constants import LIFECYCLE_FINALIZED
 from app.features.notifications.models import NotificationType
 from app.features.notifications.repository import NotificationRepository
@@ -51,6 +59,7 @@ class ChainReconciliation:
         self.chain = chain
         self.notifications = NotificationService(session)
         self.notification_repo = NotificationRepository(session)
+        self.audit = AuditTrail(session)
         self.snapshot_repo = DocumentSnaphotRepository(session)
         self.user_repo = UserRepository(session)
 
@@ -139,6 +148,17 @@ class ChainReconciliation:
         lawyers = await self.user_repo.list_ids_by_role(ROLE_LAWYER)
         for finding in unalerted:
             title, body = _ALERTS[finding.status]
+            # One event per finding; every lawyer gets the notification.
+            await self.audit.record(
+                action=INTEGRITY_ANCHORED_RECORD_MISSING,
+                module=MODULE_INTEGRITY,
+                description=f"{title}: {finding.document_id}",
+                resource_type=RESOURCE_DOCUMENT,
+                resource_id=finding.document_id,
+                outcome=OUTCOME_FAILURE,
+                visibility=VISIBILITY_LAWYERS,
+                details={"finding": finding.status},
+            )
             for user_id in lawyers:
                 await self.notifications.create(
                     user_id=user_id,

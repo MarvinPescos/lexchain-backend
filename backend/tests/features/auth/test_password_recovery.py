@@ -65,8 +65,8 @@ def gotrue(monkeypatch):
 
 
 @pytest.fixture
-def service(gotrue):
-    return AuthService(session=None)
+def service(gotrue, session):
+    return AuthService(session=session)
 
 
 # === Request a recovery email ===

@@ -12,6 +12,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 import app.all_models  # Ensure all SQLAlchemy models are registered at startup
 from app.features.admin import router as admin_router
+from app.features.audit import router as audit_router
 from app.features.auth import router as auth_router
 
 from app.features.books import router as book_router
@@ -198,6 +199,7 @@ app.include_router(document_router)
 app.include_router(retrieval_router)
 app.include_router(admin_router)
 app.include_router(notification_router)
+app.include_router(audit_router)
 app.include_router(book_router)
 app.include_router(google_router)
 app.include_router(health_router)

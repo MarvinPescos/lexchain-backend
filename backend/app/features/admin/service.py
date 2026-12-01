@@ -2,6 +2,19 @@ import uuid
 
 from app.core import settings
 from app.features.admin.repository import InvitationRepository
+from app.features.audit import AuditTrail, Notice
+from app.features.audit.constants import (
+    ADMIN_INVITATION_CREATED,
+    ADMIN_INVITATION_REVOKED,
+    ADMIN_ROLE_CHANGED,
+    ADMIN_USER_DEACTIVATED,
+    ADMIN_USER_REACTIVATED,
+    MODULE_ADMIN,
+    RESOURCE_ACCOUNT,
+    RESOURCE_INVITATION,
+    VISIBILITY_LAWYERS,
+)
+from app.features.notifications.models import NotificationType
 from app.features.blockchain.repository import OnChainRecordRepository
 from app.features.documents.repository import DocumentRepository
 from app.features.users.repository import UserRepository
@@ -12,6 +25,7 @@ from app.infrastructure.email import (
     build_upgrade_email,
 )
 from app.infrastructure.observability.logging_setup import log
+from app.infrastructure.security.dependencies import AuthenticatedUser
 from app.shared.constants import ROLE_LAWYER
 from app.shared.errors.exceptions import BadRequestError, NotFoundError
 from fastapi import Request
@@ -34,6 +48,7 @@ class AdminService:
         self.user_repo = UserRepository(session)
         self.doc_repo = DocumentRepository(session)
         self.onchain_repo = OnChainRecordRepository(session)
+        self.audit = AuditTrail(session)
 
     # === Dashboard ===
     async def get_dashboard(self) -> AdminDashboardResponse:
@@ -90,7 +105,28 @@ class AdminService:
                     "no one would be left who can restore access."
                 )
 
+        changed = user.is_active != is_active
         await self.user_repo.update(user, is_active=is_active)
+        if changed:
+            state = "reactivated" if is_active else "deactivated"
+            await self.audit.record(
+                action=ADMIN_USER_REACTIVATED if is_active else ADMIN_USER_DEACTIVATED,
+                module=MODULE_ADMIN,
+                description=f"{state.capitalize()} a {user.role} account",
+                actor=await self.user_repo.get_by_id(actor_id),
+                subject_id=user.id,
+                resource_type=RESOURCE_ACCOUNT,
+                resource_id=user.id,
+                visibility=VISIBILITY_LAWYERS,
+                # Seen once they're back in, for a deactivation.
+                notify=Notice(
+                    user_id=user.id,
+                    type=NotificationType.ACCOUNT_STATUS_CHANGED,
+                    title=f"Account {state}",
+                    body=f"Your LexChain account was {state} by a lawyer.",
+                    metadata={"is_active": is_active},
+                ),
+            )
         await self.session.commit()
 
         log.info(
@@ -103,7 +139,7 @@ class AdminService:
 
     # === Invitations ===
     async def create_invitation(
-        self, email: str, role: str, request: Request
+        self, email: str, role: str, request: Request, actor: AuthenticatedUser
     ) -> InvitationResponse:
         existing = await self.inv_repo.get_by_email(email)
         if existing and existing.status == "pending":
@@ -133,6 +169,24 @@ class AdminService:
             user.role = role
             invitation.status = "claimed"
             invitation.claimed_by = user.id
+            await self.audit.record(
+                action=ADMIN_ROLE_CHANGED,
+                module=MODULE_ADMIN,
+                description=f"Changed an account's role from {old_role} to {role}",
+                actor=actor,
+                subject_id=user.id,
+                resource_type=RESOURCE_ACCOUNT,
+                resource_id=user.id,
+                visibility=VISIBILITY_LAWYERS,
+                details={"from_role": old_role, "to_role": role},
+                notify=Notice(
+                    user_id=user.id,
+                    type=NotificationType.ACCOUNT_ROLE_CHANGED,
+                    title="Your role changed",
+                    body=f"Your LexChain account is now a {role} account.",
+                    metadata={"from_role": old_role, "to_role": role},
+                ),
+            )
             await self.session.commit()
 
             html_body, text_body = build_upgrade_email(role)
@@ -150,6 +204,17 @@ class AdminService:
             )
         else:
             # ── New user: send invitation email with magic link ──
+            # The address stays on the invitation row, not in the trail.
+            await self.audit.record(
+                action=ADMIN_INVITATION_CREATED,
+                module=MODULE_ADMIN,
+                description=f"Invited a new {role} account",
+                actor=actor,
+                resource_type=RESOURCE_INVITATION,
+                resource_id=invitation.id,
+                visibility=VISIBILITY_LAWYERS,
+                details={"role": role},
+            )
             await self.session.commit()
 
             html_body, text_body = build_invitation_email(role, magic_link)
@@ -180,10 +245,21 @@ class AdminService:
             invitations=[InvitationResponse.model_validate(i) for i in all_inv],
         )
 
-    async def revoke_invitation(self, invitation_id: uuid.UUID) -> None:
+    async def revoke_invitation(
+        self, invitation_id: uuid.UUID, actor: AuthenticatedUser
+    ) -> None:
         inv = await self.inv_repo.get_by_id(invitation_id)
         if not inv:
             raise NotFoundError("Invitation not found")
         inv.status = "expired"
+        await self.audit.record(
+            action=ADMIN_INVITATION_REVOKED,
+            module=MODULE_ADMIN,
+            description=f"Revoked an invitation for a {inv.role} account",
+            actor=actor,
+            resource_type=RESOURCE_INVITATION,
+            resource_id=inv.id,
+            visibility=VISIBILITY_LAWYERS,
+        )
         await self.session.commit()
         log.info("admin.invitation.revoked", invitation_id=str(invitation_id))

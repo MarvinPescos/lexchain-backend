@@ -10,6 +10,14 @@ value an attacker could move.
 """
 
 from app.core import settings
+from app.features.audit import AuditTrail
+from app.features.audit.constants import (
+    INTEGRITY_ANCHOR_CORRECTED,
+    MODULE_INTEGRITY,
+    OUTCOME_FAILURE,
+    RESOURCE_CHAIN,
+    VISIBILITY_LAWYERS,
+)
 from app.features.notifications.models import NotificationType
 from app.features.notifications.repository import NotificationRepository
 from app.features.notifications.service import NotificationService
@@ -33,6 +41,7 @@ class OwnerKeyWatch:
         self.chain = chain
         self.notifications = NotificationService(session)
         self.notification_repo = NotificationRepository(session)
+        self.audit = AuditTrail(session)
         self.user_repo = UserRepository(session)
 
     async def run(self) -> OwnerWatchResponse:
@@ -64,6 +73,16 @@ class OwnerKeyWatch:
             lawyers = await self.user_repo.list_ids_by_role(ROLE_LAWYER)
             for event in unalerted.values():
                 title, body = _describe(event)
+                await self.audit.record(
+                    action=INTEGRITY_ANCHOR_CORRECTED,
+                    module=MODULE_INTEGRITY,
+                    description=title,
+                    resource_type=RESOURCE_CHAIN,
+                    resource_id=event.tx_hash,
+                    outcome=OUTCOME_FAILURE,
+                    visibility=VISIBILITY_LAWYERS,
+                    details={"tx_hash": event.tx_hash, "kind": event.kind},
+                )
                 for user_id in lawyers:
                     await self.notifications.create(
                         user_id=user_id,

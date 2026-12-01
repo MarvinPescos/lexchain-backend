@@ -35,11 +35,19 @@ from app.features.blockchain.repository import (
     OnChainRecordRepository,
     VerificationResultRepository,
 )
+from app.features.audit import AuditTrail, Notice
+from app.features.audit.constants import (
+    INTEGRITY_ARCHIVE_PROBLEM,
+    INTEGRITY_LIVE_FILE_TAMPERED,
+    INTEGRITY_RECORD_ALTERED,
+    MODULE_INTEGRITY,
+    OUTCOME_FAILURE,
+    RESOURCE_DOCUMENT,
+)
 from app.features.documents.constants import LIFECYCLE_FINALIZED
 from app.features.documents.models import Document, SignedCopy
 from app.features.notifications.models import NotificationType
 from app.features.notifications.repository import NotificationRepository
-from app.features.notifications.service import NotificationService
 from app.features.users.models import User
 from app.infrastructure.backup import BackupProvider
 from app.infrastructure.blockchain import BlockchainProvider
@@ -158,8 +166,8 @@ class SnapshotArchive:
         # Needed by verify and repair. Without it nothing can be called good.
         self.chain = chain
         self.records = RecordCheck(session, chain, backup) if chain else None
-        self.notifications = NotificationService(session)
         self.notification_repo = NotificationRepository(session)
+        self.audit = AuditTrail(session)
         self.onchain_repo = OnChainRecordRepository(session)
         self.verification_repo = VerificationResultRepository(session)
 
@@ -601,19 +609,31 @@ class SnapshotArchive:
                     tamper_report_status="NOT_APPLICABLE",
                 )
             )
-            await self.notifications.create(
-                user_id=recipient,
-                type=NotificationType.RECORD_ALTERED,
-                title="Document record altered",
-                body=(
-                    f"`{finding.field}` of {document.file_name} was changed from "
-                    f"{finding.anchored} to {finding.current}."
+            body = (
+                f"`{finding.field}` of {document.file_name} was changed from "
+                f"{finding.anchored} to {finding.current}."
+            )
+            await self.audit.record(
+                action=INTEGRITY_RECORD_ALTERED,
+                module=MODULE_INTEGRITY,
+                description=f"Record of '{document.file_name}' differs from the chain",
+                owner_id=recipient,
+                document_id=document.id,
+                resource_type=RESOURCE_DOCUMENT,
+                resource_id=document.id,
+                outcome=OUTCOME_FAILURE,
+                details={"finding": key[1]},
+                notify=Notice(
+                    user_id=recipient,
+                    type=NotificationType.RECORD_ALTERED,
+                    title="Document record altered",
+                    body=body,
+                    metadata={
+                        "document_id": key[0],
+                        "finding": key[1],
+                        "value": key[2],
+                    },
                 ),
-                event_metadata={
-                    "document_id": key[0],
-                    "finding": key[1],
-                    "value": key[2],
-                },
             )
 
     async def _alert_archive(
@@ -632,12 +652,23 @@ class SnapshotArchive:
         alerted.add(key)
         title, body = alert
         body = body.format(file_name=document.file_name) + _ARCHIVE_ALERT_ADVICE
-        await self.notifications.create(
-            user_id=recipient,
-            type=NotificationType.ARCHIVE_PROBLEM,
-            title=title,
-            body=body,
-            event_metadata={"document_id": key[0], "finding": finding},
+        await self.audit.record(
+            action=INTEGRITY_ARCHIVE_PROBLEM,
+            module=MODULE_INTEGRITY,
+            description=f"{title}: '{document.file_name}'",
+            owner_id=recipient,
+            document_id=document.id,
+            resource_type=RESOURCE_DOCUMENT,
+            resource_id=document.id,
+            outcome=OUTCOME_FAILURE,
+            details={"finding": finding},
+            notify=Notice(
+                user_id=recipient,
+                type=NotificationType.ARCHIVE_PROBLEM,
+                title=title,
+                body=body,
+                metadata={"document_id": key[0], "finding": finding},
+            ),
         )
         return title, body
 
@@ -721,13 +752,24 @@ class SnapshotArchive:
             )
         )
         title, body = _LIVE_ALERTS[status]
-        await self.notifications.create(
-            # `finalized_by` is cleared when that user is deleted.
-            user_id=document.finalized_by or document.user_id,
-            type=NotificationType.LIVE_FILE_TAMPERED,
-            title=title,
-            body=body.format(file_name=document.file_name),
-            event_metadata={"document_id": str(document.id), "status": status},
+        await self.audit.record(
+            action=INTEGRITY_LIVE_FILE_TAMPERED,
+            module=MODULE_INTEGRITY,
+            description=f"{title}: '{document.file_name}'",
+            owner_id=document.finalized_by or document.user_id,
+            document_id=document.id,
+            resource_type=RESOURCE_DOCUMENT,
+            resource_id=document.id,
+            outcome=OUTCOME_FAILURE,
+            details={"status": status},
+            notify=Notice(
+                # `finalized_by` is cleared when that user is deleted.
+                user_id=document.finalized_by or document.user_id,
+                type=NotificationType.LIVE_FILE_TAMPERED,
+                title=title,
+                body=body.format(file_name=document.file_name),
+                metadata={"document_id": str(document.id), "status": status},
+            ),
         )
 
     async def _repair(self, snapshot: DocumentSnapshot) -> BackupStatus:

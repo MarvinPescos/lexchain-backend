@@ -3,6 +3,19 @@ import uuid
 from typing import Literal
 
 from app.core import settings
+from app.features.audit import AuditTrail, Notice
+from app.features.audit.constants import (
+    ACTOR_ANONYMOUS,
+    AUTH_PASSWORD_RESET,
+    AUTH_SIGN_IN,
+    AUTH_SIGN_OUT,
+    AUTH_SIGN_UP,
+    MODULE_AUTH,
+    OUTCOME_FAILURE,
+    RESOURCE_ACCOUNT,
+)
+from app.features.notifications.models import NotificationType
+from app.features.users.models import User
 from app.features.users.repository import UserRepository
 from app.infrastructure.clients import build_supabase_auth_client, get_supabase_admin
 from app.infrastructure.observability.logging_setup import log
@@ -74,6 +87,7 @@ class AuthService:
     def __init__(self, session: AsyncSession):
         self.session = session
         self.repo = UserRepository(session)
+        self.audit = AuditTrail(session)
         # Added 2026-09-12 16:59 PST — split the two clients apart.
         # `self.supabase` was the lru_cached service-role client and every
         # end-user call ran on it, so each sign-in overwrote the shared admin
@@ -131,6 +145,11 @@ class AuthService:
             log.warning(
                 "auth.signup.rejected", email=_mask_email(data.email), error=str(e)
             )
+            await self._record_failure(
+                AUTH_SIGN_UP,
+                "Sign-up refused",
+                await self.repo.get_by_email(data.email),
+            )
             if "already registered" in str(e).lower():
                 raise BadRequestError(
                     "User already registered. Please sign in or request a new verification email."
@@ -166,13 +185,14 @@ class AuthService:
         # the Supabase auth user we just created.
         try:
             # Sync user to local database
-            await self.repo.sync_from_supabase(
+            account = await self.repo.sync_from_supabase(
                 supabase_user_id=auth_response.user.id,
                 email=data.email,
                 f_name=data.f_name,
                 l_name=data.l_name,
                 is_email_verified=False,
             )
+            await self._record(AUTH_SIGN_UP, f"Registered a {account.role} account", account)
 
         except Exception as sync_err:
             log.error(
@@ -237,6 +257,11 @@ class AuthService:
             log.info(
                 "auth.signin.rejected", email=_mask_email(data.email), error=str(e)
             )
+            await self._record_failure(
+                AUTH_SIGN_IN,
+                "Sign-in failed: invalid credentials",
+                await self.repo.get_by_email(data.email),
+            )
             raise UnauthorizedError("Invalid credentials")
         # Added 2026-09-14 19:55 PST — cover the upstream being down.
         # sign_in caught only AuthApiError, so a GoTrue outage left a raw
@@ -268,6 +293,11 @@ class AuthService:
             # credentials. Wrong password / unknown address raise
             # AuthApiError and collapse to "Invalid credentials" above.
             if supabase_user:
+                await self._record_failure(
+                    AUTH_SIGN_IN,
+                    "Sign-in refused: email not verified",
+                    await self.repo.get_by_supabase_id(supabase_user.id),
+                )
                 raise UnauthorizedError(
                     "Please verify your email before signing in. Check your inbox for the confirmation link."
                 )
@@ -312,11 +342,15 @@ class AuthService:
                 "auth.signin.rejected.inactive_account",
                 email=_mask_email(data.email),
             )
+            await self._record_failure(
+                AUTH_SIGN_IN, "Sign-in refused: account deactivated", user
+            )
             raise UnauthorizedError(
                 "Account is deactivated. Contact your administrator."
             )
 
         log.info("auth.signin.succeeded", email=_mask_email(data.email))
+        await self._record(AUTH_SIGN_IN, "Signed in", user)
 
         if supabase_user.email_confirmed_at is not None:
             await self._claim_document_invites(user.id, email)
@@ -405,6 +439,15 @@ class AuthService:
             )
         else:
             log.info("auth.signout.succeeded", user_id=str(user.user_id))
+        await self.audit.record(
+            action=AUTH_SIGN_OUT,
+            module=MODULE_AUTH,
+            description="Signed out",
+            actor=user,
+            owner_id=user.user_id,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=user.user_id,
+        )
 
         return MessageResponse(message="Signed out.")
 
@@ -514,6 +557,9 @@ class AuthService:
             )
         except AuthApiError as e:
             log.info("auth.reset.link_rejected", error=str(e))
+            await self._record_failure(
+                AUTH_PASSWORD_RESET, "Password reset refused: invalid link", None
+            )
             raise BadRequestError(_RESET_LINK_INVALID)
         except Exception as e:
             log.error("auth.supabase.reset.error", step="verify", error=str(e))
@@ -544,6 +590,11 @@ class AuthService:
                 supabase_user_id=verified.user.id,
                 error=str(e),
             )
+            await self._record_failure(
+                AUTH_PASSWORD_RESET,
+                "Password reset refused: password not accepted",
+                await self.repo.get_by_supabase_id(verified.user.id),
+            )
             raise BadRequestError(_RESET_PASSWORD_REJECTED)
         except Exception as e:
             log.error(
@@ -559,9 +610,63 @@ class AuthService:
             )
 
         log.info("auth.reset.succeeded", supabase_user_id=verified.user.id)
+        account = await self.repo.get_by_supabase_id(verified.user.id)
+        # The link proves only the inbox, so the account owner is told.
+        await self._record(
+            AUTH_PASSWORD_RESET,
+            "Reset the password",
+            account,
+            notify=Notice(
+                user_id=account.id,
+                type=NotificationType.PASSWORD_CHANGED,
+                title="Password changed",
+                body=(
+                    "Your LexChain password was reset and every session was "
+                    "signed out. If this wasn't you, reset it again now."
+                ),
+            )
+            if account
+            else None,
+        )
         return MessageResponse(
             message="Password updated. Please sign in with your new password."
         )
+
+    async def _record(
+        self, action: str, description: str, account: User | None, **fields
+    ) -> None:
+        """A successful auth event, on the account it was for."""
+        await self.audit.record(
+            action=action,
+            module=MODULE_AUTH,
+            description=description,
+            actor=account,
+            owner_id=account.id if account else None,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=account.id if account else None,
+            **fields,
+        )
+
+    async def _record_failure(
+        self, action: str, description: str, account: User | None
+    ) -> None:
+        """A refused auth attempt, on the account it named if there is one.
+
+        Committed now: the error about to be raised rolls the request back.
+        Whoever tried is unknown, so the actor is anonymous; the account's
+        owner sees the attempt.
+        """
+        await self.audit.record(
+            action=action,
+            module=MODULE_AUTH,
+            description=description,
+            actor_type=ACTOR_ANONYMOUS,
+            owner_id=account.id if account else None,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=account.id if account else None,
+            outcome=OUTCOME_FAILURE,
+        )
+        await self.session.commit()
 
     async def _revoke_recovery_sessions(
         self,

@@ -218,12 +218,22 @@ async def test_block_zero_is_a_configured_scan_start(reconciliation, monkeypatch
 # === Admin ===
 
 
-async def test_admin_route_returns_the_report(reconciliation, chain, lawyer):
+async def test_admin_route_returns_the_report(session, reconciliation, chain, lawyer):
+    from app.features.audit import AuditTrail
+    from app.features.audit.models import AuditEvent
+
     await chain.store_document_hash(str(uuid.uuid4()), "ab" * 32)
 
-    report = await reconcile_chain(as_auth(lawyer), reconciliation)
+    report = await reconcile_chain(as_auth(lawyer), reconciliation, AuditTrail(session))
 
     assert report.document_missing == 1
+    await session.flush()
+    run = (
+        await session.execute(
+            select(AuditEvent).where(AuditEvent.action == "admin.chain_reconciled")
+        )
+    ).scalar_one()
+    assert (run.actor_id, run.outcome) == (lawyer.id, "failure")
 
 
 # === Providers ===

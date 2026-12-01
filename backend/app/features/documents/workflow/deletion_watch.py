@@ -22,6 +22,15 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from app.core import settings
+from app.features.audit import AuditTrail
+from app.features.audit.constants import (
+    INTEGRITY_DOCUMENT_DELETED,
+    MODULE_INTEGRITY,
+    OUTCOME_FAILURE,
+    RESOURCE_DOCUMENT,
+    VISIBILITY_LAWYERS,
+    VISIBILITY_PRIVATE,
+)
 from app.features.notifications.models import NotificationType
 from app.features.notifications.service import NotificationService
 from app.features.users.models import User
@@ -60,6 +69,7 @@ class DeletionWatch:
         self.repo = DeletedDocumentRepository(session)
         self.notifications = NotificationService(session)
         self.user_repo = UserRepository(session)
+        self.audit = AuditTrail(session)
 
     async def run(self) -> None:
         now = datetime.now(timezone.utc)
@@ -143,7 +153,23 @@ class DeletionWatch:
         emails: list[tuple[str, str]] = []
         for deleted in unalerted:
             title, body = self._message(deleted)
-            for user_id in await self._recipients(deleted):
+            recipients = await self._recipients(deleted)
+            # The owner's, while they exist; every lawyer's once they're gone,
+            # matching who is notified.
+            owner_alive = recipients == [deleted.user_id]
+            await self.audit.record(
+                action=INTEGRITY_DOCUMENT_DELETED,
+                module=MODULE_INTEGRITY,
+                description=f"{title}: '{deleted.file_name or deleted.document_id}'",
+                owner_id=deleted.user_id if owner_alive else None,
+                document_id=deleted.document_id,
+                resource_type=RESOURCE_DOCUMENT,
+                resource_id=deleted.document_id,
+                outcome=OUTCOME_FAILURE,
+                visibility=VISIBILITY_PRIVATE if owner_alive else VISIBILITY_LAWYERS,
+                details={"source": deleted.source, "cascaded": deleted.cascaded},
+            )
+            for user_id in recipients:
                 await self.notifications.create(
                     user_id=user_id,
                     type=NotificationType.DOCUMENT_DELETED,
