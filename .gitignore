@@ -160,3 +160,8 @@ ssh-key-2026-07-27.key.pub
 
 # Working notes and local issue files
 .scratch/
+
+# Capstone/thesis documents stay local
+/*.docx
+/*.pdf
+.~lock.*#
