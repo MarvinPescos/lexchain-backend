@@ -40,6 +40,13 @@ class NotificationType(str, enum.Enum):
     ANCHOR_CORRECTED = "anchor_corrected"
     # A document row is gone, whether or not it was ever finalized.
     DOCUMENT_DELETED = "document_deleted"
+    # Account changes made by someone else, or a password reset. Sent by the
+    # audit trail with the event that records them.
+    ACCOUNT_ROLE_CHANGED = "account_role_changed"
+    ACCOUNT_STATUS_CHANGED = "account_status_changed"
+    PASSWORD_CHANGED = "password_changed"
+    # A client accepted or declined the owner's invitation to a document.
+    INVITATION_RESPONDED = "invitation_responded"
 
 
 class Notification(Base, TimestampMixin):

@@ -5,6 +5,18 @@ from .service import AdminService
 from .dependencies import (
     get_admin_service, get_chain_reconciliation, get_snapshot_archive,
 )
+from app.features.audit import AuditTrail
+from app.features.audit.constants import (
+    ADMIN_BACKUPS_VERIFIED,
+    ADMIN_CHAIN_RECONCILED,
+    MODULE_ADMIN,
+    OUTCOME_FAILURE,
+    OUTCOME_SUCCESS,
+    RESOURCE_BACKUPS,
+    RESOURCE_CHAIN,
+    VISIBILITY_LAWYERS,
+)
+from app.features.audit.dependencies import get_audit_trail
 from app.features.blockchain.reconciliation import ChainReconciliation
 from app.features.blockchain.schemas import ChainReconcileResponse
 from app.features.snapshot.backups import SnapshotArchive
@@ -67,7 +79,9 @@ async def create_invitation(
     current_user: AuthenticatedUser = Depends(require_lawyer),
     service: AdminService = Depends(get_admin_service),
 ) -> InvitationResponse:
-    return await service.create_invitation(body.email, body.role, request)
+    return await service.create_invitation(
+        body.email, body.role, request, current_user
+    )
 @router.get(
     "/invitations",
     response_model=InvitationListResponse,
@@ -95,7 +109,7 @@ async def revoke_invitation(
     current_user: AuthenticatedUser = Depends(require_lawyer),
     service: AdminService = Depends(get_admin_service),
 ):
-    await service.revoke_invitation(invitation_id)
+    await service.revoke_invitation(invitation_id, current_user)
 
 
 # Added 2026-09-12 16:59 PST — lets a lawyer actually use the is_active guard.
@@ -150,8 +164,30 @@ async def verify_backups(
     repair: bool = Query(False, description="Re-archive missing or bad backups"),
     current_user: AuthenticatedUser = Depends(require_lawyer),
     archive: SnapshotArchive = Depends(get_snapshot_archive),
+    audit: AuditTrail = Depends(get_audit_trail),
 ) -> BackupVerificationResponse:
-    return await archive.verify(repair=repair)
+    report = await archive.verify(repair=repair)
+    # Failure means problems were found, not that the check failed to run.
+    await audit.record(
+        action=ADMIN_BACKUPS_VERIFIED,
+        module=MODULE_ADMIN,
+        description=(
+            f"Verified {report.checked} document backups"
+            + (" with repair" if repair else "")
+            + f": {len(report.problems)} with problems"
+        ),
+        actor=current_user,
+        resource_type=RESOURCE_BACKUPS,
+        visibility=VISIBILITY_LAWYERS,
+        outcome=OUTCOME_FAILURE if report.problems else OUTCOME_SUCCESS,
+        details={
+            "repair": repair,
+            "checked": report.checked,
+            "problems": len(report.problems),
+            "repaired": report.repaired,
+        },
+    )
+    return report
 
 
 @router.post(
@@ -175,5 +211,26 @@ async def verify_backups(
 async def reconcile_chain(
     current_user: AuthenticatedUser = Depends(require_lawyer),
     reconciliation: ChainReconciliation = Depends(get_chain_reconciliation),
+    audit: AuditTrail = Depends(get_audit_trail),
 ) -> ChainReconcileResponse:
-    return await reconciliation.run()
+    report = await reconciliation.run()
+    await audit.record(
+        action=ADMIN_CHAIN_RECONCILED,
+        module=MODULE_ADMIN,
+        description=(
+            "Chain reconciliation skipped: no scan start block"
+            if report.skipped
+            else f"Reconciled {report.checked} anchored documents: "
+            f"{len(report.problems)} with problems"
+        ),
+        actor=current_user,
+        resource_type=RESOURCE_CHAIN,
+        visibility=VISIBILITY_LAWYERS,
+        outcome=OUTCOME_FAILURE if report.problems else OUTCOME_SUCCESS,
+        details={
+            "skipped": report.skipped,
+            "checked": report.checked,
+            "problems": len(report.problems),
+        },
+    )
+    return report

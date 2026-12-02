@@ -52,6 +52,15 @@ class NotificationRepository(BaseRepository[Notification]):
         return result.scalar() or 0
 
     async def mark_read(self, notification_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        return await self._set_read(notification_id, user_id, is_read=True)
+
+    async def mark_unread(self, notification_id: uuid.UUID, user_id: uuid.UUID) -> bool:
+        return await self._set_read(notification_id, user_id, is_read=False)
+
+    async def _set_read(
+        self, notification_id: uuid.UUID, user_id: uuid.UUID, is_read: bool
+    ) -> bool:
+        """False when there is no such notification for this recipient."""
         result = await self.session.execute(
             select(Notification).where(
                 Notification.id == notification_id,
@@ -61,7 +70,7 @@ class NotificationRepository(BaseRepository[Notification]):
         notification = result.scalar_one_or_none()
         if not notification:
             return False
-        await self.update(notification, is_read=True)
+        await self.update(notification, is_read=is_read)
         return True
 
     async def mark_all_read(self, user_id: uuid.UUID) -> int:

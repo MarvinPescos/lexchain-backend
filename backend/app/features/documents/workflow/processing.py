@@ -8,6 +8,12 @@ approved text means enrichment failed, anything else means OCR did.
 
 import uuid
 
+from app.features.audit import AuditTrail
+from app.features.audit.constants import (
+    MODULE_PROCESSING,
+    PROCESSING_RETRIED,
+    RESOURCE_DOCUMENT,
+)
 from app.infrastructure.observability.logging_setup import log
 from app.infrastructure.queue import DocumentQueue
 from app.infrastructure.security.dependencies import AuthenticatedUser
@@ -34,6 +40,7 @@ class DocumentProcessing:
         self.dispatcher = DocumentDispatcher(session, queue)
         self.access = DocumentAccess(session)
         self.extraction_repo = DocumentExtractionRepository(session)
+        self.audit = AuditTrail(session)
 
     async def retry(
         self, user: AuthenticatedUser, document_id: uuid.UUID
@@ -59,6 +66,17 @@ class DocumentProcessing:
         # Same outbox as intake/approve: the job commits with the status.
         document.status = status
         dispatch = await self.dispatcher.record(document_id, job)
+        await self.audit.record(
+            action=PROCESSING_RETRIED,
+            module=MODULE_PROCESSING,
+            description=f"Retried processing of '{document.file_name}'",
+            actor=user,
+            owner_id=document.user_id,
+            document_id=document_id,
+            resource_type=RESOURCE_DOCUMENT,
+            resource_id=document_id,
+            details={"job": job},
+        )
         await self.session.commit()
 
         await self.dispatcher.send(dispatch)

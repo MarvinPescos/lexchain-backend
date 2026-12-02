@@ -90,6 +90,14 @@ class ResendVerificationRequest(BaseModel):
     email: EmailStr = Field(..., description="Email address to resend verification to")
 
 
+class VerifyEmailRequest(BaseModel):
+    token_hash: str = Field(
+        ...,
+        min_length=1,
+        description="The `token_hash` query parameter from the confirmation link",
+    )
+
+
 class PasswordRecoveryRequest(BaseModel):
     email: EmailStr = Field(..., description="Address to send the reset link to")
 

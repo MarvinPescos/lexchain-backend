@@ -3,6 +3,20 @@ import uuid
 from typing import Literal
 
 from app.core import settings
+from app.features.audit import AuditTrail, Notice
+from app.features.audit.constants import (
+    ACTOR_ANONYMOUS,
+    AUTH_EMAIL_VERIFIED,
+    AUTH_PASSWORD_RESET,
+    AUTH_SIGN_IN,
+    AUTH_SIGN_OUT,
+    AUTH_SIGN_UP,
+    MODULE_AUTH,
+    OUTCOME_FAILURE,
+    RESOURCE_ACCOUNT,
+)
+from app.features.notifications.models import NotificationType
+from app.features.users.models import User
 from app.features.users.repository import UserRepository
 from app.infrastructure.clients import (
     SupabaseMfa,
@@ -46,6 +60,17 @@ _RESEND_MESSAGE = (
 _RECOVERY_MESSAGE = (
     "If that address has an account, a password reset link has been sent. "
     "Please check your inbox."
+)
+
+# Expired, already used and never-issued links are not told apart: GoTrue
+# answers all three alike. An already-verified user who reopens the link lands
+# here too, hence the sign-in path alongside the resend one.
+_VERIFY_LINK_INVALID = (
+    "This verification link is invalid or has expired. If your email is "
+    "already verified, sign in; otherwise request a new verification email."
+)
+_VERIFY_UNAVAILABLE = (
+    "Email verification is unavailable right now. Please try the link again later."
 )
 
 # Expired, already used and never-issued links are not told apart.
@@ -101,6 +126,7 @@ class AuthService:
     def __init__(self, session: AsyncSession):
         self.session = session
         self.repo = UserRepository(session)
+        self.audit = AuditTrail(session)
         # Added 2026-09-12 16:59 PST — split the two clients apart.
         # `self.supabase` was the lru_cached service-role client and every
         # end-user call ran on it, so each sign-in overwrote the shared admin
@@ -142,6 +168,9 @@ class AuthService:
                 {
                     "email": data.email,
                     "password": data.password,
+                    "options": {
+                        "email_redirect_to": settings.EMAIL_CONFIRM_REDIRECT
+                    },
                 },
             )
 
@@ -158,6 +187,11 @@ class AuthService:
         except AuthApiError as e:
             log.warning(
                 "auth.signup.rejected", email=_mask_email(data.email), error=str(e)
+            )
+            await self._record_failure(
+                AUTH_SIGN_UP,
+                "Sign-up refused",
+                await self.repo.get_by_email(data.email),
             )
             if "already registered" in str(e).lower():
                 raise BadRequestError(
@@ -194,13 +228,14 @@ class AuthService:
         # the Supabase auth user we just created.
         try:
             # Sync user to local database
-            await self.repo.sync_from_supabase(
+            account = await self.repo.sync_from_supabase(
                 supabase_user_id=auth_response.user.id,
                 email=data.email,
                 f_name=data.f_name,
                 l_name=data.l_name,
                 is_email_verified=False,
             )
+            await self._record(AUTH_SIGN_UP, f"Registered a {account.role} account", account)
 
         except Exception as sync_err:
             log.error(
@@ -265,6 +300,11 @@ class AuthService:
             log.info(
                 "auth.signin.rejected", email=_mask_email(data.email), error=str(e)
             )
+            await self._record_failure(
+                AUTH_SIGN_IN,
+                "Sign-in failed: invalid credentials",
+                await self.repo.get_by_email(data.email),
+            )
             raise UnauthorizedError("Invalid credentials")
         # Added 2026-09-14 19:55 PST — cover the upstream being down.
         # sign_in caught only AuthApiError, so a GoTrue outage left a raw
@@ -296,6 +336,11 @@ class AuthService:
             # credentials. Wrong password / unknown address raise
             # AuthApiError and collapse to "Invalid credentials" above.
             if supabase_user:
+                await self._record_failure(
+                    AUTH_SIGN_IN,
+                    "Sign-in refused: email not verified",
+                    await self.repo.get_by_supabase_id(supabase_user.id),
+                )
                 raise UnauthorizedError(
                     "Please verify your email before signing in. Check your inbox for the confirmation link."
                 )
@@ -340,11 +385,15 @@ class AuthService:
                 "auth.signin.rejected.inactive_account",
                 email=_mask_email(data.email),
             )
+            await self._record_failure(
+                AUTH_SIGN_IN, "Sign-in refused: account deactivated", user
+            )
             raise UnauthorizedError(
                 "Account is deactivated. Contact your administrator."
             )
 
         log.info("auth.signin.succeeded", email=_mask_email(data.email))
+        await self._record(AUTH_SIGN_IN, "Signed in", user)
 
         if supabase_user.email_confirmed_at is not None:
             await self._claim_document_invites(user.id, email)
@@ -636,6 +685,15 @@ class AuthService:
             )
         else:
             log.info("auth.signout.succeeded", user_id=str(user.user_id))
+        await self.audit.record(
+            action=AUTH_SIGN_OUT,
+            module=MODULE_AUTH,
+            description="Signed out",
+            actor=user,
+            owner_id=user.user_id,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=user.user_id,
+        )
 
         return MessageResponse(message="Signed out.")
 
@@ -667,7 +725,11 @@ class AuthService:
         try:
             await asyncio.to_thread(
                 build_supabase_auth_client().auth.resend,
-                {"type": "signup", "email": email},
+                {
+                    "type": "signup",
+                    "email": email,
+                    "options": {"email_redirect_to": settings.EMAIL_CONFIRM_REDIRECT},
+                },
             )
             log.info("auth.verification.resent", email=_mask_email(email))
         except AuthApiError as e:
@@ -684,6 +746,62 @@ class AuthService:
             )
 
         return MessageResponse(message=_RESEND_MESSAGE)
+
+    async def verify_email(self, token_hash: str) -> MessageResponse:
+        """
+        Confirm a sign-up from its confirmation link, then send the user to sign in.
+
+        Only GoTrue accepting the link confirms the address; opening the page
+        proves nothing. GoTrue opens a session on success; it is closed at once,
+        so the link verifies the inbox without signing anyone in.
+
+        Args:
+            token_hash: The `token_hash` carried by the confirmation link.
+
+        Returns:
+            A `MessageResponse` telling the user to sign in.
+
+        Raises:
+            BadRequestError: If the link is invalid, expired or already used.
+            BadGatewayError: If Supabase is unreachable; the link usually still works.
+        """
+        try:
+            # Blocking call — see the note in sign_up.
+            verified = await asyncio.to_thread(
+                build_supabase_auth_client().auth.verify_otp,
+                {"type": "email", "token_hash": token_hash},
+            )
+        except AuthApiError as e:
+            log.info("auth.verify.link_rejected", error=str(e))
+            await self._record_failure(
+                AUTH_EMAIL_VERIFIED, "Email verification refused: invalid link", None
+            )
+            raise BadRequestError(_VERIFY_LINK_INVALID)
+        except Exception as e:
+            log.error("auth.supabase.verify.error", step="verify", error=str(e))
+            raise BadGatewayError(_VERIFY_UNAVAILABLE)
+
+        if not verified.user:
+            raise BadRequestError(_VERIFY_LINK_INVALID)
+        if verified.session:
+            await self._revoke_link_session(
+                verified.session.access_token,
+                verified.user.id,
+                "local",
+                "auth.supabase.verify.error",
+            )
+
+        log.info("auth.verify.succeeded", supabase_user_id=verified.user.id)
+        account = await self.repo.get_by_supabase_id(verified.user.id)
+        if account:
+            await self.repo.update(account, is_email_verified=True)
+        else:
+            # Sign-in creates the local row and reads the flag from GoTrue.
+            log.warning(
+                "auth.verify.no_local_account", supabase_user_id=verified.user.id
+            )
+        await self._record(AUTH_EMAIL_VERIFIED, "Verified the email address", account)
+        return MessageResponse(message="Email verified. You can now sign in.")
 
     async def request_password_recovery(self, email: str) -> MessageResponse:
         """
@@ -745,6 +863,9 @@ class AuthService:
             )
         except AuthApiError as e:
             log.info("auth.reset.link_rejected", error=str(e))
+            await self._record_failure(
+                AUTH_PASSWORD_RESET, "Password reset refused: invalid link", None
+            )
             raise BadRequestError(_RESET_LINK_INVALID)
         except Exception as e:
             log.error("auth.supabase.reset.error", step="verify", error=str(e))
@@ -775,6 +896,11 @@ class AuthService:
                 supabase_user_id=verified.user.id,
                 error=str(e),
             )
+            await self._record_failure(
+                AUTH_PASSWORD_RESET,
+                "Password reset refused: password not accepted",
+                await self.repo.get_by_supabase_id(verified.user.id),
+            )
             raise BadRequestError(_RESET_PASSWORD_REJECTED)
         except Exception as e:
             log.error(
@@ -785,26 +911,84 @@ class AuthService:
             )
             raise BadGatewayError(_RESET_UNAVAILABLE)
         finally:
-            await self._revoke_recovery_sessions(
-                verified.session.access_token, verified.user.id, revoke_scope
+            await self._revoke_link_session(
+                verified.session.access_token,
+                verified.user.id,
+                revoke_scope,
+                "auth.supabase.reset.error",
             )
 
         log.info("auth.reset.succeeded", supabase_user_id=verified.user.id)
+        account = await self.repo.get_by_supabase_id(verified.user.id)
+        # The link proves only the inbox, so the account owner is told.
+        await self._record(
+            AUTH_PASSWORD_RESET,
+            "Reset the password",
+            account,
+            notify=Notice(
+                user_id=account.id,
+                type=NotificationType.PASSWORD_CHANGED,
+                title="Password changed",
+                body=(
+                    "Your LexChain password was reset and every session was "
+                    "signed out. If this wasn't you, reset it again now."
+                ),
+            )
+            if account
+            else None,
+        )
         return MessageResponse(
             message="Password updated. Please sign in with your new password."
         )
 
-    async def _revoke_recovery_sessions(
+    async def _record(
+        self, action: str, description: str, account: User | None, **fields
+    ) -> None:
+        """A successful auth event, on the account it was for."""
+        await self.audit.record(
+            action=action,
+            module=MODULE_AUTH,
+            description=description,
+            actor=account,
+            owner_id=account.id if account else None,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=account.id if account else None,
+            **fields,
+        )
+
+    async def _record_failure(
+        self, action: str, description: str, account: User | None
+    ) -> None:
+        """A refused auth attempt, on the account it named if there is one.
+
+        Committed now: the error about to be raised rolls the request back.
+        Whoever tried is unknown, so the actor is anonymous; the account's
+        owner sees the attempt.
+        """
+        await self.audit.record(
+            action=action,
+            module=MODULE_AUTH,
+            description=description,
+            actor_type=ACTOR_ANONYMOUS,
+            owner_id=account.id if account else None,
+            resource_type=RESOURCE_ACCOUNT,
+            resource_id=account.id if account else None,
+            outcome=OUTCOME_FAILURE,
+        )
+        await self.session.commit()
+
+    async def _revoke_link_session(
         self,
         access_token: str,
         supabase_user_id: str,
         scope: Literal["global", "local"],
+        error_event: str,
     ) -> None:
         """
-        Sign out after a reset attempt; logged, never raised.
+        Sign out the session an email link opened; logged, never raised.
 
-        If the password has changed the link is spent either way, so a 502
-        here would only send the user round a loop.
+        The link is spent either way, so a 502 here would only send the user
+        round a loop.
         """
         try:
             # Blocking call — see the note in sign_up.
@@ -813,7 +997,7 @@ class AuthService:
             )
         except Exception as e:
             log.error(
-                "auth.supabase.reset.error",
+                error_event,
                 step="revoke_sessions",
                 scope=scope,
                 supabase_user_id=supabase_user_id,

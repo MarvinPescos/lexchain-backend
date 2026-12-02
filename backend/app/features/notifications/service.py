@@ -57,5 +57,8 @@ class NotificationService:
     async def mark_read(self, user_id: uuid.UUID, notification_id: uuid.UUID) -> bool:
         return await self.repo.mark_read(notification_id, user_id)
 
+    async def mark_unread(self, user_id: uuid.UUID, notification_id: uuid.UUID) -> bool:
+        return await self.repo.mark_unread(notification_id, user_id)
+
     async def mark_all_read(self, user_id: uuid.UUID) -> int:
         return await self.repo.mark_all_read(user_id)

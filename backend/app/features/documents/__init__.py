@@ -12,6 +12,7 @@ from .models import (
     SignedCopy,
 )
 from .repository import DocumentRepository
+from . import history_audit  # noqa: F401 — registers the audit mirror
 
 __all__ = [
     "router",

@@ -36,6 +36,45 @@ def handle_party_added(
     )
 
 
+async def record_document_anchored(
+    session, user_id: str, document_title: str, document_id: str, tx_hash: str
+) -> None:
+    """Record the anchor as a system event and notify the lawyer with it."""
+    from app.features.audit import AuditTrail, Notice
+    from app.features.audit.constants import (
+        DOCUMENT_ANCHORED,
+        MODULE_DOCUMENTS,
+        RESOURCE_DOCUMENT,
+    )
+
+    await AuditTrail(session).record(
+        action=DOCUMENT_ANCHORED,
+        module=MODULE_DOCUMENTS,
+        description=f"Anchored '{document_title}' on the blockchain",
+        owner_id=uuid.UUID(user_id),
+        document_id=uuid.UUID(document_id),
+        resource_type=RESOURCE_DOCUMENT,
+        resource_id=document_id,
+        details={"tx_hash": tx_hash},
+        notify=Notice(
+            user_id=uuid.UUID(user_id),
+            type=NotificationType.DOCUMENT_RECORDED,
+            title="Document recorded on-chain",
+            body=f"'{document_title}' has been anchored to the blockchain.",
+            metadata={"document_id": document_id, "tx_hash": tx_hash},
+        ),
+    )
+
+
+async def _document_anchored(user_id, document_title, document_id, tx_hash):
+    import app.all_models  # noqa: F401
+    async with AsyncSessionLocal() as session:
+        await record_document_anchored(
+            session, user_id, document_title, document_id, tx_hash
+        )
+        await session.commit()
+
+
 @celery_task(name="notifications.party_removed")
 def handle_party_removed(
     party_user_id: uuid.UUID,
@@ -71,46 +110,81 @@ def handle_document_recorded(
     tx_hash: str,
 ):
     run_async(
-        _create_notification(
-            user_id=user_id,
-            type=NotificationType.DOCUMENT_RECORDED,
-            title="Document recorded on-chain",
-            body=f"'{document_title}' has been anchored to the blockchain.",
-            metadata={"document_id": document_id, "tx_hash": tx_hash},
-        )
+        _document_anchored(str(user_id), document_title, document_id, tx_hash)
     )
+
+
+async def record_processing_outcome(
+    session, user_id: str, document_title: str, document_id: str, status: str
+) -> None:
+    """Record how a pipeline run ended, as a system event, and notify the
+    lawyer with it."""
+    from app.features.audit import AuditTrail, Notice
+    from app.features.audit.constants import (
+        MODULE_PROCESSING,
+        OUTCOME_FAILURE,
+        OUTCOME_SUCCESS,
+        PROCESSING_AWAITING_REVIEW,
+        PROCESSING_COMPLETED,
+        PROCESSING_FAILED,
+        RESOURCE_DOCUMENT,
+    )
+
+    # Three outcomes now: OCR finished and needs the issuer, enrichment finished,
+    # or something failed. Anything not explicitly a success must not be reported
+    # as a failure, or the issuer is told a document broke when it is simply
+    # waiting on them.
+    outcome = OUTCOME_SUCCESS
+    if status == "awaiting_review":
+        action = PROCESSING_AWAITING_REVIEW
+        notification_type = NotificationType.DOCUMENT_PROCESSED
+        title = "Document ready for review"
+        body = f"'{document_title}' has been extracted and needs your review."
+    elif status == "completed":
+        action = PROCESSING_COMPLETED
+        notification_type = NotificationType.DOCUMENT_PROCESSED
+        title = "Document processed"
+        body = f"'{document_title}' is ready."
+    else:
+        action, outcome = PROCESSING_FAILED, OUTCOME_FAILURE
+        notification_type = NotificationType.DOCUMENT_FAILED
+        title = "Document processing failed"
+        body = f"Processing failed for '{document_title}'."
+
+    await AuditTrail(session).record(
+        action=action,
+        module=MODULE_PROCESSING,
+        description=f"{title}: '{document_title}'",
+        owner_id=uuid.UUID(user_id),
+        document_id=uuid.UUID(document_id),
+        resource_type=RESOURCE_DOCUMENT,
+        resource_id=document_id,
+        outcome=outcome,
+        details={"status": status},
+        notify=Notice(
+            user_id=uuid.UUID(user_id),
+            type=notification_type,
+            title=title,
+            body=body,
+            metadata={"document_id": document_id, "status": status},
+        ),
+    )
+
+
+async def _processing_outcome(user_id, document_title, document_id, status):
+    import app.all_models  # noqa: F401
+    async with AsyncSessionLocal() as session:
+        await record_processing_outcome(
+            session, user_id, document_title, document_id, status
+        )
+        await session.commit()
 
 
 @celery_task(name="notifications.document_processed")
 def handle_document_processed(
     user_id: uuid.UUID, document_title: str, document_id: str, status: str
 ):
-    # Three outcomes now: OCR finished and needs the issuer, enrichment finished,
-    # or something failed. Anything not explicitly a success must not be reported
-    # as a failure, or the issuer is told a document broke when it is simply
-    # waiting on them.
-    if status == "awaiting_review":
-        notification_type = NotificationType.DOCUMENT_PROCESSED
-        title = "Document ready for review"
-        body = f"'{document_title}' has been extracted and needs your review."
-    elif status == "completed":
-        notification_type = NotificationType.DOCUMENT_PROCESSED
-        title = "Document processed"
-        body = f"'{document_title}' is ready."
-    else:
-        notification_type = NotificationType.DOCUMENT_FAILED
-        title = "Document processing failed"
-        body = f"Processing failed for '{document_title}'."
-
-    run_async(
-        _create_notification(
-            user_id=user_id,
-            type=notification_type,
-            title=title,
-            body=body,
-            metadata={"document_id": document_id, "status": status},
-        )
-    )
+    run_async(_processing_outcome(str(user_id), document_title, document_id, status))
 
 
 async def _send_draft_activity_email(user_id, subject, body, document_name, draft_url):

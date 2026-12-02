@@ -8,6 +8,19 @@ import uuid
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
+from app.features.audit import AuditTrail, Notice
+from app.features.audit.constants import (
+    MODULE_SHARING,
+    RESOURCE_PARTY,
+    SHARING_INVITATION_ACCEPTED,
+    SHARING_INVITATION_CLAIMED,
+    SHARING_INVITATION_DECLINED,
+    SHARING_INVITATION_RESENT,
+    SHARING_PARTY_ADDED,
+    SHARING_PARTY_INVITED_BY_EMAIL,
+    SHARING_PARTY_REMOVED,
+)
+from app.features.notifications.models import NotificationType
 from app.infrastructure.observability.logging_setup import log
 from app.infrastructure.security.dependencies import AuthenticatedUser
 from app.shared.constants import (
@@ -47,6 +60,7 @@ class DocumentSharing:
         self.drafting = drafting
         self.repo = DocumentRepository(session)
         self.access = DocumentAccess(session)
+        self.audit = AuditTrail(session)
 
     async def add_party(
         self,
@@ -69,7 +83,7 @@ class DocumentSharing:
         user_repo = UserRepository(self.session)
         party_user = await user_repo.get_by_email(email)
         if not party_user:
-            return await self._invite_by_email(doc, owner_id, email, role)
+            return await self._invite_by_email(doc, user, email, role)
 
         if party_user.id == doc.user_id:
             raise BadRequestError("The document owner is already a party")
@@ -98,6 +112,18 @@ class DocumentSharing:
             party = await self.repo.add_party(document_id, party_user.id, role, email)
 
         await self.session.refresh(party, ["user"])
+        await self.audit.record(
+            action=SHARING_PARTY_ADDED,
+            module=MODULE_SHARING,
+            description=f"Invited a party as {role} to '{doc.file_name}'",
+            actor=user,
+            owner_id=doc.user_id,
+            subject_id=party_user.id,
+            document_id=document_id,
+            resource_type=RESOURCE_PARTY,
+            resource_id=party.id,
+            details={"role": role},
+        )
         await self.session.commit()
 
         log.info(
@@ -176,6 +202,27 @@ class DocumentSharing:
             status=status,
             responded_at=datetime.now(timezone.utc),
         )
+        document = await self.repo.get_by_id(invitation.document_id)
+        assert document is not None  # The party row cascades with it.
+        verb = "accepted" if accept else "declined"
+        await self.audit.record(
+            action=SHARING_INVITATION_ACCEPTED if accept else SHARING_INVITATION_DECLINED,
+            module=MODULE_SHARING,
+            description=f"{verb.capitalize()} the invitation to '{document.file_name}'",
+            actor=user,
+            owner_id=document.user_id,
+            subject_id=user.user_id,
+            document_id=document.id,
+            resource_type=RESOURCE_PARTY,
+            resource_id=invitation.id,
+            notify=Notice(
+                user_id=document.user_id,
+                type=NotificationType.INVITATION_RESPONDED,
+                title=f"Invitation {verb}",
+                body=f"Your invitation to '{document.file_name}' was {verb}.",
+                metadata={"document_id": str(document.id), "status": status},
+            ),
+        )
         await self.session.commit()
 
         if accept:
@@ -247,6 +294,7 @@ class DocumentSharing:
             if invite is None:
                 raise NotFoundError("Party not found on this document")
             await self.repo.delete(invite)
+            await self._record_removal(user, document_id, invite.id, None)
             await self.session.commit()
             log.info(
                 "document.party.invite_removed",
@@ -277,6 +325,7 @@ class DocumentSharing:
         notify = party.status != PARTY_STATUS_DECLINED
         was_pending = party.status == PARTY_STATUS_PENDING
         await self.repo.remove_party(document_id, party_user_id)
+        await self._record_removal(user, document_id, party.id, party_user_id)
         await self.session.commit()
 
         if revocation is not None:
@@ -317,6 +366,25 @@ class DocumentSharing:
         parties = await self.repo.claim_email_invites(user_id, email)
         if not parties:
             return 0
+        from app.features.users.models import User
+
+        account = await self.session.get(User, user_id)
+        for party in parties:
+            document = await self.repo.get_by_id(party.document_id)
+            await self.audit.record(
+                action=SHARING_INVITATION_CLAIMED,
+                module=MODULE_SHARING,
+                description=(
+                    f"Joined '{document.file_name if document else ''}' "
+                    "from an email invitation"
+                ),
+                actor=account,
+                owner_id=document.user_id if document else None,
+                subject_id=user_id,
+                document_id=party.document_id,
+                resource_type=RESOURCE_PARTY,
+                resource_id=party.id,
+            )
         await self.session.commit()
         for party in parties:
             await self._grant_draft_access(party)
@@ -341,6 +409,16 @@ class DocumentSharing:
             raise NotFoundError("No email invitation with that id on this document")
 
         await self._renew(party)
+        await self.audit.record(
+            action=SHARING_INVITATION_RESENT,
+            module=MODULE_SHARING,
+            description=f"Resent an email invitation to '{doc.file_name}'",
+            actor=user,
+            owner_id=doc.user_id,
+            document_id=document_id,
+            resource_type=RESOURCE_PARTY,
+            resource_id=party.id,
+        )
         await self.session.commit()
         log.info(
             "document.party.invite_resent",
@@ -354,9 +432,10 @@ class DocumentSharing:
     # ========== helpers =============
 
     async def _invite_by_email(
-        self, doc, owner_id: uuid.UUID, email: str, role: str
+        self, doc, user: AuthenticatedUser, email: str, role: str
     ) -> DocumentParty:
         """Invite an address with no account. It joins when they first sign in."""
+        owner_id = user.user_id
         if role in PRIVILEGED_PARTY_ROLES:
             raise BadRequestError(
                 f"Cannot add as {role}. Only lawyers can be signers or editors, "
@@ -373,6 +452,18 @@ class DocumentSharing:
             # Inviting an expired address again reopens its invitation.
             party.role = role
         await self._renew(party)
+        # No address in the trail: the party row holds it while it exists.
+        await self.audit.record(
+            action=SHARING_PARTY_INVITED_BY_EMAIL,
+            module=MODULE_SHARING,
+            description=f"Invited someone without an account to '{doc.file_name}'",
+            actor=user,
+            owner_id=doc.user_id,
+            document_id=doc.id,
+            resource_type=RESOURCE_PARTY,
+            resource_id=party.id,
+            details={"role": role},
+        )
         await self.session.commit()
 
         log.info(
@@ -383,6 +474,28 @@ class DocumentSharing:
         )
         await self._email_invite(doc, party)
         return party
+
+    async def _record_removal(
+        self,
+        user: AuthenticatedUser,
+        document_id: uuid.UUID,
+        party_id: uuid.UUID,
+        party_user_id: uuid.UUID | None,
+    ) -> None:
+        document = await self.repo.get_by_id(document_id)
+        assert document is not None
+        what = "a party" if party_user_id else "an email invitation"
+        await self.audit.record(
+            action=SHARING_PARTY_REMOVED,
+            module=MODULE_SHARING,
+            description=f"Removed {what} from '{document.file_name}'",
+            actor=user,
+            owner_id=document.user_id,
+            subject_id=party_user_id,
+            document_id=document_id,
+            resource_type=RESOURCE_PARTY,
+            resource_id=party_id,
+        )
 
     async def _renew(self, party: DocumentParty) -> None:
         party.invite_expires_at = datetime.now(timezone.utc) + PARTY_INVITE_TTL
