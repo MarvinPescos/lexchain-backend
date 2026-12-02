@@ -213,6 +213,36 @@ async def test_both_sides_are_read_by_the_engine_chosen_for_the_original(
     assert ocr.calls == [original, storage.objects[url]]
 
 
+async def test_an_engine_that_fell_back_mid_check_rereads_the_original(
+    verifier, finalized, storage, ocr, lawyer
+):
+    document_id, url = finalized
+    original = storage.objects[url]
+    await _tamper(storage, ocr, url, laid_out(ORIGINAL[0], ORIGINAL[2]))
+    on_marker = laid_out(*ORIGINAL).model_copy(update={"meta": {"engine": "marker-api"}})
+    on_mineru = laid_out(*ORIGINAL).model_copy(update={"meta": {"engine": "mineru-api"}})
+    current = ocr.results[storage.objects[url]].model_copy(
+        update={"meta": {"engine": "mineru-api"}}
+    )
+    ocr.results[storage.objects[url]] = current
+    reads = iter([on_marker, on_mineru])
+    extract = ocr.extract
+
+    async def fall_back_after_the_first_read(file_data: bytes) -> ExtractionResult:
+        if file_data == original:
+            ocr.calls.append(file_data)
+            return next(reads)
+        return await extract(file_data)
+
+    ocr.extract = fall_back_after_the_first_read
+
+    result = await verifier.verify_document(as_auth(lawyer), document_id)
+
+    assert ocr.calls == [original, storage.objects[url], original]
+    assert result.tamper_report.deleted == 1
+    assert result.tamper_report.replaced == result.tamper_report.inserted == 0
+
+
 async def test_change_outside_the_text_is_not_reported_as_no_change(
     verifier, finalized, storage, ocr, lawyer
 ):
@@ -224,6 +254,27 @@ async def test_change_outside_the_text_is_not_reported_as_no_change(
     assert result.status == "TAMPERED"
     assert result.tamper_report_status == "UNAVAILABLE"
     assert result.tamper_report is None
+
+
+async def test_ocr_spacing_drift_is_not_a_change(
+    verifier, finalized, storage, ocr, lawyer
+):
+    document_id, url = finalized
+    await _tamper(
+        storage,
+        ocr,
+        url,
+        laid_out(
+            "DEED OF  ABSOLUTE SALE",
+            "The price is PHP 50,000.00.",
+            "Signed in Manila .",
+        ),
+    )
+
+    report = (await verifier.verify_document(as_auth(lawyer), document_id)).tamper_report
+
+    [segment] = report.segments
+    assert segment.original_text == "The price is PHP 500,000.00."
 
 
 async def test_capped_report_still_counts_every_change(
@@ -373,3 +424,67 @@ async def test_not_anchored_document_claims_no_diff(
     assert result.status == "NOT_ANCHORED"
     assert result.tamper_report_status == "NOT_APPLICABLE"
     assert result.tamper_report is None
+
+
+def _blocks(*texts):
+    return [
+        {"index": i, "text": t, "page_idx": 0, "bbox": [0, i, 1, i + 1]}
+        for i, t in enumerate(texts)
+    ]
+
+
+def test_deleted_block_is_not_compared_with_the_block_below():
+    from app.features.blockchain.tamper import diff_blocks
+
+    original = _blocks(
+        "DEED OF ABSOLUTE SALE",
+        "Signed in Manila.",
+        "Doc. No. 12; Page No. 3; Book No. I",
+    )
+    # The block above Doc No is gone and OCR read Doc No slightly differently.
+    current = _blocks("DEED OF ABSOLUTE SALE", "Doc. No. 12, Page No. 3; Book No. I")
+
+    segments = sorted(
+        diff_blocks(original, current)["segments"],
+        key=lambda s: s["original_line_start"],
+    )
+
+    assert [(s["type"], s["original_text"], s["current_text"]) for s in segments] == [
+        ("delete", "Signed in Manila.", ""),
+        (
+            "replace",
+            "Doc. No. 12; Page No. 3; Book No. I",
+            "Doc. No. 12, Page No. 3; Book No. I",
+        ),
+    ]
+
+
+def test_block_read_in_another_order_is_compared_with_itself():
+    from app.features.blockchain.tamper import diff_blocks
+
+    original = _blocks(
+        "IN WITNESS WHEREOF, I have hereunto set my hand",
+        "Daniela Mae Villareal (Signature of Affiant)",
+        "JURAT",
+        "Doc. No. 6, Page No. 6 Book No. 1, Series of 2026",
+    )
+    # The signature is gone, and OCR now reads Doc No before JURAT.
+    current = _blocks(
+        "IN WITNESS WHEREOF, I have hereunto set my hand",
+        "Doc. No. 6. Page No. 6. Book No. 1, Series of 2026",
+        "JURAT",
+    )
+
+    segments = sorted(
+        diff_blocks(original, current)["segments"],
+        key=lambda s: s["original_line_start"],
+    )
+
+    assert [(s["type"], s["original_text"], s["current_text"]) for s in segments] == [
+        ("delete", "Daniela Mae Villareal (Signature of Affiant)", ""),
+        (
+            "replace",
+            "Doc. No. 6, Page No. 6 Book No. 1, Series of 2026",
+            "Doc. No. 6. Page No. 6. Book No. 1, Series of 2026",
+        ),
+    ]

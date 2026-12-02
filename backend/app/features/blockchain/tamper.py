@@ -10,6 +10,7 @@ here is `difflib` from the standard library — no new dependency.
 """
 
 import re
+import unicodedata
 from difflib import SequenceMatcher
 from typing import Any
 
@@ -35,16 +36,20 @@ _IDENTIFIER = re.compile(
 )
 
 
-_SPACE = re.compile(r"\s+")
+_WHITESPACE = re.compile(r"\s+")
+
+
+def _comparable(text: str) -> str:
+    """The text as the diff compares it.
+
+    OCR spaces the same print differently between runs ("Tel.No." against
+    "Tel. No."), and folds look-alike characters inconsistently. Neither is an
+    edit, so both are ignored; every other character still counts.
+    """
+    return _WHITESPACE.sub("", unicodedata.normalize("NFKC", text))
+
+
 _NOT_ALNUM = re.compile(r"[\W_]+")
-
-
-def _key(text: str) -> str:
-    """Text with whitespace dropped: OCR adds and loses spaces between reads
-    ("No.123456" / "No. 123456"), which changes nothing in the document."""
-    return _SPACE.sub("", text)
-
-
 # Letters OCR mixes up from one read of a stamp to the next, folded to one.
 _LOOKALIKES = str.maketrans({"i": "l", "|": "l", "!": "l", "j": "l", "e": "c"})
 
@@ -78,7 +83,8 @@ def _classify(original: str, current: str) -> tuple[str, str]:
 
     Returns (severity, human-readable reason). Money moving is the worst case,
     then other figures, dates and reference numbers, then wording. A change in
-    punctuation alone is most likely the OCR reading the page differently.
+    punctuation or look-alike letters alone is most likely OCR reading the page
+    differently.
     """
     if original and current and _ocr_noise(original, current):
         return (
@@ -168,6 +174,77 @@ def _editable_blocks(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     ]
 
 
+# Below this, two blocks are different text rather than one edited block.
+_PAIR_THRESHOLD = 0.5
+
+
+def _pair_changed(
+    a: list[str], b: list[str], runs: list[tuple[int, int, int, int]]
+) -> list[tuple[str, int, int, int, int]]:
+    """Turn the changed runs into per-block ops, pairing blocks by likeness.
+
+    OCR does not always read side-by-side regions in the same order, so an
+    edited block can land in a different run from its original, on the far
+    side of an unchanged block. Pairing across the whole document keeps a
+    deleted block from being compared with whatever block sits beside it.
+
+    Returns `replace` for a pair whose text differs, and `delete` / `insert`
+    for blocks with no counterpart, adjacent ones merged.
+    """
+    a_idx = [i for i1, i2, _, _ in runs for i in range(i1, i2)]
+    b_idx = [j for _, _, j1, j2 in runs for j in range(j1, j2)]
+
+    candidates = []
+    for i in a_idx:
+        for j in b_idx:
+            m = SequenceMatcher(None, a[i], b[j])
+            if m.quick_ratio() >= _PAIR_THRESHOLD and (r := m.ratio()) >= _PAIR_THRESHOLD:
+                candidates.append((r, i, j))
+    pairs: dict[int, int] = {}
+    taken: set[int] = set()
+    for _, i, j in sorted(candidates, key=lambda c: (-c[0], c[1], c[2])):
+        if i not in pairs and j not in taken:
+            pairs[i] = j
+            taken.add(j)
+
+    # A run rewritten block for block, with nothing alike left over, is still
+    # reported as one replace per block rather than a delete plus an insert.
+    for i1, i2, j1, j2 in runs:
+        left_a = [i for i in range(i1, i2) if i not in pairs]
+        left_b = [j for j in range(j1, j2) if j not in taken]
+        if left_a and len(left_a) == len(left_b):
+            for i, j in zip(left_a, left_b):
+                pairs[i] = j
+                taken.add(j)
+
+    ops: list[tuple[str, int, int, int, int]] = []
+
+    def push(op: str, i: int, j: int) -> None:
+        if op == "delete" and ops and ops[-1][0] == "delete" and ops[-1][2] == i:
+            ops[-1] = ("delete", ops[-1][1], i + 1, j, j)
+        elif op == "insert" and ops and ops[-1][0] == "insert" and ops[-1][4] == j:
+            ops[-1] = ("insert", i, i, ops[-1][3], j + 1)
+        elif op == "delete":
+            ops.append(("delete", i, i + 1, j, j))
+        else:
+            ops.append(("insert", i, i, j, j + 1))
+
+    for i1, i2, j1, j2 in runs:
+        for i in range(i1, i2):
+            if i in pairs:
+                j = pairs[i]
+                # Same text, only read in a different order: not an edit.
+                if a[i] != b[j]:
+                    ops.append(("replace", i, i + 1, j, j + 1))
+            else:
+                push("delete", i, j1)
+        for j in range(j1, j2):
+            if j not in taken:
+                push("insert", i2, j)
+    return ops
+
+
+
 def diff_blocks(
     original_blocks: list[dict[str, Any]],
     current_blocks: list[dict[str, Any]],
@@ -185,6 +262,8 @@ def diff_blocks(
     b_blocks = _editable_blocks(current_blocks)
     a = [(b.get("text") or "").strip() for b in a_blocks]
     b = [(b.get("text") or "").strip() for b in b_blocks]
+    a_key = [_comparable(t) for t in a]
+    b_key = [_comparable(t) for t in b]
 
     segments: list[dict[str, Any]] = []
     counts = {"replace": 0, "insert": 0, "delete": 0}
@@ -232,23 +311,18 @@ def diff_blocks(
             }
         )
 
-    a_keys, b_keys = [_key(t) for t in a], [_key(t) for t in b]
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_keys, b_keys).get_opcodes():
-        if tag == "equal":
-            continue
-        # Equal-length replacements are reported block by block, skipping
-        # blocks that did not change, so each segment outlines one region.
-        if tag == "replace" and i2 - i1 == j2 - j1:
-            for k in range(i2 - i1):
-                if a_keys[i1 + k] != b_keys[j1 + k]:
-                    emit("replace", i1 + k, i1 + k + 1, j1 + k, j1 + k + 1)
-        else:
-            emit(tag, i1, i2, j1, j2)
+    runs = [
+        (i1, i2, j1, j2)
+        for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_key, b_key).get_opcodes()
+        if tag != "equal"
+    ]
+    for op, i1, i2, j1, j2 in _pair_changed(a_key, b_key, runs):
+        emit(op, i1, i2, j1, j2)
 
     order = {SEVERITY_CRITICAL: 0, SEVERITY_MAJOR: 1, SEVERITY_MINOR: 2}
     segments.sort(key=lambda s: (order[s["severity"]], s["original_line_start"]))
 
-    similarity = SequenceMatcher(None, "\n".join(a_keys), "\n".join(b_keys)).ratio()
+    similarity = SequenceMatcher(None, "".join(a_key), "".join(b_key)).ratio()
 
     return {
         "segments": segments,
@@ -270,6 +344,8 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
     breakdown, plus counts for a summary line.
     """
     a, b = _split(original), _split(current)
+    a_key = [_comparable(t) for t in a]
+    b_key = [_comparable(t) for t in b]
 
     segments: list[dict[str, Any]] = []
     counts = {"replaced": 0, "inserted": 0, "deleted": 0}
@@ -302,8 +378,7 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
             }
         )
 
-    a_keys, b_keys = [_key(t) for t in a], [_key(t) for t in b]
-    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_keys, b_keys).get_opcodes():
+    for tag, i1, i2, j1, j2 in SequenceMatcher(None, a_key, b_key).get_opcodes():
         if tag == "equal":
             continue
 
@@ -313,7 +388,7 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
             # line, skipping lines that did not change.
             if i2 - i1 == j2 - j1:
                 for offset in range(i2 - i1):
-                    if a_keys[i1 + offset] == b_keys[j1 + offset]:
+                    if a_key[i1 + offset] == b_key[j1 + offset]:
                         continue
                     add(
                         "replace", i1 + offset, i1 + offset + 1,
@@ -336,7 +411,7 @@ def diff_text(original: str, current: str, max_segments: int = 200) -> dict[str,
     order = {SEVERITY_CRITICAL: 0, SEVERITY_MAJOR: 1, SEVERITY_MINOR: 2}
     segments.sort(key=lambda s: (order[s["severity"]], s["original_line_start"]))
 
-    similarity = SequenceMatcher(None, original, current).ratio()
+    similarity = SequenceMatcher(None, _comparable(original), _comparable(current)).ratio()
 
     return {
         "segments": segments,
