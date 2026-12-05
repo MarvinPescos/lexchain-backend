@@ -49,6 +49,8 @@ the **Site URL**. The email still arrives, but its link opens the homepage.
 - The `{{ .RedirectTo }}` and `{{ .TokenHash }}` placeholders are Supabase
   template variables, not tokens.
 - `&amp;` is `&`, encoded for HTML.
+- The logo is served from the project's public `Images` storage bucket. Keep
+  that object in place, or the emails show a broken image.
 
 **4. Auth → Providers → Email.**
 - **Confirm email**: on.
@@ -89,8 +91,10 @@ screenshots or logs. Each link check below needs its own fresh email.
    `422` before the link is checked, so the link still works. A password that
    passes the policy but that Supabase refuses returns `400`, and that does use
    up the link.
-9. **Sign-up.** Sign up with a fresh inbox. The email links to `/verify-email`,
-   and opening it shows "Email verified". Sign in. Opening the link again shows
-   the recovery path, not success.
+9. **Sign-up.** Sign up with a fresh inbox. The email links to `/verify-email`
+   with `token_hash` and `type=email` in the query string, not a `#access_token`
+   fragment. Opening it and selecting **Confirm email** shows "Email verified"
+   and **Go to sign in**. Sign in. Opening the link again shows the recovery
+   path, not success.
 10. **Resend.** `POST /auth/resend-verification` for an unverified account. Its
     link behaves like the one in step 9.

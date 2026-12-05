@@ -1,6 +1,7 @@
 """The Supabase email templates kept in the repo, and the startup check on the
 pages their links open."""
 
+import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -52,7 +53,11 @@ def test_each_template_is_branded_and_self_contained(name):
     html = template(name)
 
     assert "LexChain" in html
-    assert "<script" not in html and "<img" not in html
+    assert "<script" not in html
+    # The logo is the only picture: a public https URL, never inline data.
+    assert all(
+        src.startswith("https://") for src in re.findall(r'<img[^>]*src="([^"]*)"', html)
+    )
     assert "notary" not in html.lower()
 
 

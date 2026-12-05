@@ -1,21 +1,42 @@
-<!doctype html>
+<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Confirm your LexChain email</title>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Confirm your LexChain account</title>
 </head>
-<body style="margin:0;padding:24px 12px;background:#f5faff;font-family:Arial,sans-serif;color:#0c2b49;">
-  <table role="presentation" style="width:100%;max-width:520px;margin:0 auto;border-collapse:collapse;">
-    <tr><td style="padding:32px;background:#fff;border:1px solid #e4eef9;border-radius:20px;">
-      <p style="margin:0 0 28px;font-size:20px;font-weight:bold;color:#0067b3;">LexChain</p>
-      <h1 style="margin:0 0 16px;font-size:26px;line-height:1.25;color:#0c2b49;">Confirm your email</h1>
-      <p style="margin:0 0 20px;font-size:15px;line-height:1.6;color:#4b6382;">Welcome to LexChain. Select the button below to confirm this is your email address, then sign in.</p>
-      <p style="margin:0 0 24px;"><a href="{{ .RedirectTo }}?token_hash={{ .TokenHash }}&amp;type=email" style="display:inline-block;padding:14px 24px;border-radius:10px;background:#0067b3;color:#fff;font-size:15px;font-weight:bold;text-decoration:none;">Confirm email</a></p>
-      <p style="margin:0 0 12px;font-size:14px;line-height:1.6;color:#4b6382;">The link works once and expires after an hour. If it has expired, request a new verification email from the sign-in page.</p>
-      <p style="margin:0;font-size:14px;line-height:1.6;color:#4b6382;">If you did not create a LexChain account, you can ignore this email.</p>
-    </td></tr>
-    <tr><td style="padding:20px 8px;text-align:center;font-size:12px;line-height:1.5;color:#5b6f8a;">LexChain · Document integrity and verification</td></tr>
+<body style="margin:0;padding:0;background-color:#f8fafc;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',Arial,sans-serif;-webkit-font-smoothing:antialiased;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="width:100%;background-color:#f8fafc;border-spacing:0;">
+    <tr>
+      <td style="padding:60px 12px;">
+        <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="width:100%;max-width:520px;margin:0 auto;background-color:#ffffff;border:1px solid #e2e8f0;border-radius:12px;border-spacing:0;box-shadow:0 4px 6px -1px rgba(0,0,0,0.05),0 2px 4px -1px rgba(0,0,0,0.03);">
+          <!-- Header / Logo -->
+          <tr>
+            <td style="padding:40px 40px 24px 40px;text-align:center;">
+              <img src="https://blhehsoeswwsyigjokbw.supabase.co/storage/v1/object/public/Images/707896831_1039785408720054_5554403800279641171_n.png" alt="LexChain" style="height:38px;max-width:100%;display:block;margin:0 auto;border:0;">
+            </td>
+          </tr>
+          <!-- Body -->
+          <tr>
+            <td style="padding:0 40px 40px 40px;text-align:center;color:#334155;">
+              <h1 style="font-size:24px;font-weight:700;color:#0f172a;margin:0 0 12px 0;letter-spacing:-0.025em;">Welcome to LexChain!</h1>
+              <p style="font-size:15px;line-height:24px;margin:0 0 24px 0;color:#475569;">Thank you for signing up. Before you can begin securing and managing your legal repository, please confirm your email address by clicking the verification button below:</p>
+              <div style="text-align:center;margin:32px 0 16px 0;">
+                <a href="{{ .RedirectTo }}?token_hash={{ .TokenHash }}&amp;type=email" style="background-color:#2563eb;border-radius:8px;color:#ffffff;display:inline-block;font-size:15px;font-weight:600;line-height:48px;text-decoration:none;text-align:center;width:220px;box-shadow:0 4px 6px -1px rgba(37,99,235,0.2);">Confirm Email Address</a>
+              </div>
+              <p style="font-size:13px;line-height:20px;margin:24px 0 0 0;color:#64748b;">The link works once and expires after an hour. If it has expired, you can request a new verification email from the sign-in page.</p>
+            </td>
+          </tr>
+          <!-- Footer -->
+          <tr>
+            <td style="padding:24px 40px;background-color:#f8fafc;text-align:center;color:#64748b;font-size:12px;border-top:1px solid #e2e8f0;border-radius:0 0 12px 12px;">
+              <p style="margin:0 0 8px 0;font-size:12px;line-height:18px;color:#64748b;">This email was sent because this address was used to create a LexChain account. If you did not register, you can safely ignore this email.</p>
+              <span style="font-size:11px;color:#94a3b8;">&copy; 2026 LexChain. All rights reserved.</span>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
   </table>
 </body>
 </html>
