@@ -224,6 +224,24 @@ class AuthService:
         if not auth_response.user:
             raise BadRequestError("Failed to create user")
 
+        # Added 2026-12-03 — GoTrue's anti-enumeration answer for a taken email.
+        # With email confirmation on, signing up an address that already has an
+        # account does not raise "already registered": GoTrue returns a fake
+        # user with a random id and no identities. That id then collided with
+        # the existing row on users_email_key and surfaced as a 500.
+        if getattr(auth_response.user, "identities", None) == []:
+            log.warning(
+                "auth.signup.rejected", email=_mask_email(data.email), error="email taken"
+            )
+            await self._record_failure(
+                AUTH_SIGN_UP,
+                "Sign-up refused",
+                await self.repo.get_by_email(data.email),
+            )
+            raise BadRequestError(
+                "User already registered. Please sign in or request a new verification email."
+            )
+
         # Step 2: Sync to local DB. If this fails, compensate by deleting
         # the Supabase auth user we just created.
         try:

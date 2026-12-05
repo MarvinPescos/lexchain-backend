@@ -92,6 +92,33 @@ async def test_sign_up_sends_the_confirmation_link_to_the_verify_page(
     assert credentials["options"] == CONFIRM
 
 
+async def test_signing_up_a_taken_email_is_a_400_not_a_500(
+    service, gotrue, unverified, monkeypatch
+):
+    # GoTrue's anti-enumeration answer: a fake user with a random id and no
+    # identities, instead of an "already registered" error.
+    monkeypatch.setattr(
+        gotrue,
+        "sign_up",
+        lambda credentials: SimpleNamespace(
+            user=SimpleNamespace(
+                id=str(uuid.uuid4()), email=credentials["email"], identities=[]
+            ),
+            session=None,
+        ),
+    )
+
+    with pytest.raises(BadRequestError, match="already registered"):
+        await service.sign_up(
+            SignUpRequest(
+                email=unverified.email,
+                password="Str0ngPassword!",
+                f_name="New",
+                l_name="Client",
+            )
+        )
+
+
 async def test_a_resent_link_goes_to_the_same_page(service, gotrue):
     await service.resend_verification_email("new@firm.ph")
 
